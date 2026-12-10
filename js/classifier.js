@@ -1,6 +1,6 @@
 import * as Seed from './seed.js';
 
-const ENV_THEMES = Seed.ENV_THEMES || Seed.ES_THEMES || [
+export const ENV_THEMES = Seed.ENV_THEMES || Seed.ES_THEMES || [
   'Bisnis Rendah Karbon & Capex',
   'Target & Roadmap Dekarbonisasi (Scope 1&2)',
   'Scope 3 & Emisi Produk',
@@ -8,7 +8,8 @@ const ENV_THEMES = Seed.ENV_THEMES || Seed.ES_THEMES || [
   'Biodiversitas & Nature',
   'ESG Strategy & Stakeholder Engagement'
 ];
-const SOC_THEMES = Seed.SOC_THEMES || [
+
+export const SOC_THEMES = Seed.SOC_THEMES || [
   'Just Transition & Tenaga Kerja',
   'Komunitas & Mekanisme Keluhan',
   'HSSE Policies / Commitment / Risk & Mitigation',
@@ -16,14 +17,13 @@ const SOC_THEMES = Seed.SOC_THEMES || [
   'Worker Welfare & Wellbeing',
   'CSR & Community Engagement'
 ];
-const GOV_THEMES = Seed.GOV_THEMES || [
+
+export const GOV_THEMES = Seed.GOV_THEMES || [
   'Governance, Assurance & Insentif',
   'Corruption',
   'Corporate Ethics',
   'Legal Lawsuits'
 ];
-
-export { ENV_THEMES, SOC_THEMES, GOV_THEMES };
 
 export function stripTaxonomyCode(str) {
   return String(str || '').replace(/^T\d+\s*[-–:]\s*/i, '').trim();
