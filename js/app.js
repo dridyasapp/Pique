@@ -1,20 +1,23 @@
 import { loadState, saveState, resetToSeed, exportJsonBackup } from './store.js';
-import { ES_THEMES, GOV_THEMES } from './seed.js';
-import { autoClassify } from './classifier.js';
+import { ENV_THEMES, SOC_THEMES, GOV_THEMES } from './seed.js';
+import { autoClassify, stripTaxonomyCode } from './classifier.js';
 import { parseExcelFile, parseWordFile, exportToExcel, exportToPpt } from './io.js';
 
 let S = loadState();
 const ui = {
   route: 'dashboard',
-  pillar: 'ALL',       // ALL | E&S | Governance
-  year: 'ALL',         // ALL | 2026 | 2027 | ...
+  pillar: 'ALL',       // ALL | Environment | Social | Governance
+  source: 'ALL',       // ALL | ESG Tracker 2026 | Form Response Investor - ESG | Form Response CRA - ESG
+  year: 'ALL',         // ALL | 2026 | 2025 | 2024 | ...
   quarter: 'ALL',      // ALL | Q1 | Q2 | Q3 | Q4
   status: 'ALL',       // ALL | Answered | In Progress | Pending | OVERDUE
   search: '',
+  page: 1,
+  pageSize: 50,
   editId: null,
-  reminderPic: null,   // PIC unit name or 'SINGLE:<id>'
-  reminderLang: 'ID',  // ID | EN
-  wordPreview: null,   // { fileName, investor, investorType, date, deadline, items: [] }
+  reminderPic: null,
+  reminderLang: 'ID',
+  wordPreview: null,
   toast: null
 };
 
@@ -48,9 +51,16 @@ function getAvailableYears() {
   return [...ys].sort().reverse();
 }
 
-function getFilteredQueries() {
+function getAvailableSources() {
+  const ss = new Set();
+  S.queries.forEach((q) => { if (q.sourceSheet) ss.add(q.sourceSheet); });
+  return [...ss];
+}
+
+function getFilteredQueries(ignorePillar = false) {
   return S.queries.filter((q) => {
-    if (ui.pillar !== 'ALL' && q.pillar !== ui.pillar) return false;
+    if (!ignorePillar && ui.pillar !== 'ALL' && q.pillar !== ui.pillar) return false;
+    if (ui.source !== 'ALL' && (q.sourceSheet || '') !== ui.source) return false;
     if (ui.year !== 'ALL' && (!q.date || !q.date.startsWith(ui.year))) return false;
     if (ui.quarter !== 'ALL' && q.date) {
       const m = +q.date.slice(5, 7);
@@ -70,9 +80,16 @@ function getFilteredQueries() {
 
 function periodLabel() {
   const parts = [];
+  if (ui.source !== 'ALL') parts.push(ui.source);
   if (ui.quarter !== 'ALL') parts.push(ui.quarter);
   parts.push(ui.year === 'ALL' ? 'All Years' : ui.year);
-  return parts.join(' ');
+  return parts.join(' · ');
+}
+
+function pillarBadge(pillar) {
+  if (pillar === 'Environment') return `<span class="pill ok">Environment (E)</span>`;
+  if (pillar === 'Social') return `<span class="pill info">Social (S)</span>`;
+  return `<span class="pill navy">Governance (G)</span>`;
 }
 
 // ---------------- HEADER & GLOBAL FILTERS ----------------
@@ -103,15 +120,20 @@ function renderHeader() {
 
 function renderFilterBar() {
   const years = getAvailableYears();
+  const sources = getAvailableSources();
   return `<div class="filter-bar">
     <div class="filter-group">
-      <span class="filter-label">Periode:</span>
+      <span class="filter-label">Filter:</span>
+      <select data-filter="source" title="Sumber Dataset Excel">
+        <option value="ALL" ${ui.source === 'ALL' ? 'selected' : ''}>Semua Dataset (${S.queries.length})</option>
+        ${sources.map((s) => `<option value="${esc(s)}" ${ui.source === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+      </select>
       <select data-filter="year">
-        <option value="ALL" ${ui.year === 'ALL' ? 'selected' : ''}>Semua Tahun (Multi-Year)</option>
+        <option value="ALL" ${ui.year === 'ALL' ? 'selected' : ''}>Semua Tahun</option>
         ${years.map((y) => `<option value="${y}" ${ui.year === y ? 'selected' : ''}>Tahun ${y}</option>`).join('')}
       </select>
       <select data-filter="quarter">
-        <option value="ALL" ${ui.quarter === 'ALL' ? 'selected' : ''}>Semua Kuartal (FY)</option>
+        <option value="ALL" ${ui.quarter === 'ALL' ? 'selected' : ''}>Semua Kuartal</option>
         <option value="Q1" ${ui.quarter === 'Q1' ? 'selected' : ''}>Q1 (Jan–Mar)</option>
         <option value="Q2" ${ui.quarter === 'Q2' ? 'selected' : ''}>Q2 (Apr–Jun)</option>
         <option value="Q3" ${ui.quarter === 'Q3' ? 'selected' : ''}>Q3 (Jul–Sep)</option>
@@ -119,16 +141,34 @@ function renderFilterBar() {
       </select>
       <select data-filter="status">
         <option value="ALL" ${ui.status === 'ALL' ? 'selected' : ''}>Semua Status</option>
-        <option value="Answered" ${ui.status === 'Answered' ? 'selected' : ''}>✓ Sudah Dijawab (Answered)</option>
-        <option value="In Progress" ${ui.status === 'In Progress' ? 'selected' : ''}>⏳ Sedang Diproses (In Progress)</option>
-        <option value="Pending" ${ui.status === 'Pending' ? 'selected' : ''}>● Belum Dijawab (Pending)</option>
-        <option value="OVERDUE" ${ui.status === 'OVERDUE' ? 'selected' : ''}>⚠ Melewati Deadline (Overdue)</option>
+        <option value="Answered" ${ui.status === 'Answered' ? 'selected' : ''}>✓ Answered</option>
+        <option value="In Progress" ${ui.status === 'In Progress' ? 'selected' : ''}>⏳ In Progress / Draft</option>
+        <option value="Pending" ${ui.status === 'Pending' ? 'selected' : ''}>● Pending</option>
+        <option value="OVERDUE" ${ui.status === 'OVERDUE' ? 'selected' : ''}>⚠ Overdue</option>
       </select>
     </div>
     <div class="filter-group">
-      <input type="text" placeholder="Cari pertanyaan, investor, tema, PIC..." value="${esc(ui.search)}" data-filter="search" style="min-width:250px;">
-      ${(ui.year !== 'ALL' || ui.quarter !== 'ALL' || ui.status !== 'ALL' || ui.search) ? `<button class="btn sm ghost" data-act="clear-filters">Reset Filter</button>` : ''}
+      <input type="text" placeholder="Cari pertanyaan, investor, tema, PIC..." value="${esc(ui.search)}" data-filter="search" style="min-width:230px;">
+      ${(ui.source !== 'ALL' || ui.year !== 'ALL' || ui.quarter !== 'ALL' || ui.status !== 'ALL' || ui.search) ? `<button class="btn sm ghost" data-act="clear-filters">Reset</button>` : ''}
     </div>
+  </div>`;
+}
+
+function renderPillarTabs() {
+  const baseList = getFilteredQueries(true);
+  const cntAll = baseList.length;
+  const cntE = baseList.filter((q) => q.pillar === 'Environment').length;
+  const cntS = baseList.filter((q) => q.pillar === 'Social').length;
+  const cntG = baseList.filter((q) => q.pillar === 'Governance').length;
+
+  const tabs = [
+    ['ALL', `Semua Pilar`, cntAll],
+    ['Environment', `Environment (E)`, cntE],
+    ['Social', `Social (S)`, cntS],
+    ['Governance', `Governance (G)`, cntG]
+  ];
+  return `<div class="tabs">
+    ${tabs.map(([k, lbl, c]) => `<button class="tab ${ui.pillar === k ? 'on' : ''}" data-act="set-pillar" data-v="${k}">${lbl} <span class="cnt">${c}</span></button>`).join('')}
   </div>`;
 }
 
@@ -136,7 +176,8 @@ function renderFilterBar() {
 function viewDashboard() {
   const list = getFilteredQueries();
   const total = list.length;
-  const esCount = list.filter((q) => q.pillar === 'E&S').length;
+  const envCount = list.filter((q) => q.pillar === 'Environment').length;
+  const socCount = list.filter((q) => q.pillar === 'Social').length;
   const govCount = list.filter((q) => q.pillar === 'Governance').length;
   const answered = list.filter((q) => q.status === 'Answered').length;
   const unanswered = total - answered;
@@ -144,17 +185,16 @@ function viewDashboard() {
   const respRate = total ? Math.round((answered / total) * 100) : 0;
   const uniqueInv = new Set(list.map((q) => q.investor)).size;
 
-  // Hitung topik paling banyak ditanyakan
   const themeMap = {};
   list.forEach((q) => {
-    if (!themeMap[q.theme]) themeMap[q.theme] = { theme: q.theme, pillar: q.pillar, count: 0, invs: new Set() };
-    themeMap[q.theme].count++;
-    themeMap[q.theme].invs.add(q.investor);
+    const cleanT = stripTaxonomyCode(q.theme);
+    if (!themeMap[cleanT]) themeMap[cleanT] = { theme: cleanT, pillar: q.pillar, count: 0, invs: new Set() };
+    themeMap[cleanT].count++;
+    themeMap[cleanT].invs.add(q.investor);
   });
   const topThemes = Object.values(themeMap).sort((a, b) => b.count - a.count);
   const top1 = topThemes[0];
 
-  // Tren Bulanan
   const monthMap = {};
   list.forEach((q) => {
     const m = q.date ? q.date.slice(0, 7) : 'Unknown';
@@ -163,7 +203,6 @@ function viewDashboard() {
   const months = Object.keys(monthMap).sort();
   const maxMonthVal = Math.max(1, ...Object.values(monthMap));
 
-  // Rekap PIC yang punya tunggakan pertanyaan belum terjawab
   const picPendingMap = {};
   list.filter((q) => q.status !== 'Answered').forEach((q) => {
     if (!picPendingMap[q.pic]) picPendingMap[q.pic] = { pic: q.pic, count: 0, overdue: 0 };
@@ -172,28 +211,20 @@ function viewDashboard() {
   });
   const pendingPics = Object.values(picPendingMap).sort((a, b) => b.overdue - a.overdue || b.count - a.count);
 
-  const tabs = [
-    ['ALL', `Semua Pilar (${S.queries.length})`],
-    ['E&S', `Environmental & Social (${S.queries.filter((q) => q.pillar === 'E&S').length})`],
-    ['Governance', `Governance (${S.queries.filter((q) => q.pillar === 'Governance').length})`]
-  ];
-
   return `
     ${renderFilterBar()}
-    <div class="tabs">
-      ${tabs.map(([k, lbl]) => `<button class="tab ${ui.pillar === k ? 'on' : ''}" data-act="set-pillar" data-v="${k}">${lbl}</button>`).join('')}
-    </div>
+    ${renderPillarTabs()}
 
     <div class="kpi-grid">
       <div class="kpi-card navy">
         <div class="kpi-top">Total Pertanyaan Masuk</div>
         <div class="kpi-hero"><span class="kpi-num">${total}</span><span class="kpi-unit">pertanyaan</span></div>
-        <div class="kpi-sub"><b>${uniqueInv}</b> Investor/CRA · E&amp;S: <b>${esCount}</b> | Gov: <b>${govCount}</b></div>
+        <div class="kpi-sub"><b>${uniqueInv}</b> Investor/CRA · E: <b>${envCount}</b> | S: <b>${socCount}</b> | G: <b>${govCount}</b></div>
       </div>
       <div class="kpi-card green">
         <div class="kpi-top">Sudah Dijawab (Response Rate)</div>
         <div class="kpi-hero"><span class="kpi-num">${respRate}%</span><span class="kpi-unit">(${answered}/${total})</span></div>
-        <div class="kpi-sub"><b>${unanswered}</b> pertanyaan masih terbuka</div>
+        <div class="kpi-sub"><b>${unanswered}</b> pertanyaan masih terbuka / draft</div>
       </div>
       <div class="kpi-card gold">
         <div class="kpi-top">Topik Paling Banyak Ditanyakan</div>
@@ -212,7 +243,7 @@ function viewDashboard() {
         <div class="card-head">
           <div>
             <h2>Jumlah Pertanyaan per Bulan</h2>
-            <div class="muted small">Otomatis menyesuaikan rentang tanggal data (${periodLabel()})</div>
+            <div class="muted small">${esc(periodLabel())} · Menampilkan ${months.length} bulan aktif</div>
           </div>
         </div>
         ${months.length ? `<div class="vchart">
@@ -232,8 +263,8 @@ function viewDashboard() {
       <section class="card">
         <div class="card-head">
           <div>
-            <h2>Topik / Tema Paling Banyak Ditanyakan</h2>
-            <div class="muted small">Distribusi pertanyaan berdasarkan tema ESG &amp; Governance</div>
+            <h2>Topik Paling Banyak Ditanyakan</h2>
+            <div class="muted small">Distribusi topik bersih (tanpa kode taksonomi)</div>
           </div>
         </div>
         ${topThemes.length ? `<div class="hbar-list">
@@ -248,7 +279,7 @@ function viewDashboard() {
           }).join('')}
         </div>
         <div class="insight-box">
-          <b>Key Insight:</b> Topik <b>"${esc(top1.theme)}"</b> menjadi perhatian utama dengan <b>${top1.count} pertanyaan</b> (${top1.invs.size} investor/CRA).
+          <b>Key Insight:</b> Topik <b>"${esc(top1.theme)}"</b> mendominasi perhatian investor dengan <b>${top1.count} pertanyaan</b> dari <b>${top1.invs.size} institusi</b>.
         </div>` : '<p class="muted">Belum ada data topik.</p>'}
       </section>
     </div>
@@ -257,7 +288,7 @@ function viewDashboard() {
       <div class="card-head">
         <div>
           <h2>Monitoring Pertanyaan Belum Terjawab &amp; Generator Email Reminder</h2>
-          <div class="muted small">Klik <b>Buat Email Reminder</b> untuk menyusun email otomatis per PIC penjawab beserta daftar pertanyaan yang melewati/mendekati deadline</div>
+          <div class="muted small">Klik tombol PIC di bawah ini untuk membuat email reminder otomatis berisi daftar pertanyaan yang belum selesai</div>
         </div>
       </div>
       ${pendingPics.length ? `
@@ -268,8 +299,8 @@ function viewDashboard() {
             </button>
           `).join('')}
         </div>
-        ${renderQueryTable(list.filter((q) => q.status !== 'Answered'))}
-      ` : '<p class="pill ok">✓ Seluruh pertanyaan pada periode ini sudah terjawab!</p>'}
+        ${renderQueryTable(list.filter((q) => q.status !== 'Answered'), true)}
+      ` : '<p class="pill ok">✓ Seluruh pertanyaan pada filter ini sudah terjawab!</p>'}
     </section>
   `;
 }
@@ -279,21 +310,36 @@ function viewLonglist() {
   const list = getFilteredQueries();
   return `
     ${renderFilterBar()}
+    ${renderPillarTabs()}
     <section class="card">
       <div class="card-head">
         <div>
           <h2>Master Long List Pertanyaan Investor (${list.length})</h2>
-          <div class="muted small">Klik <b>Edit / Jawab</b> untuk memperbarui status, PIC, deadline, atau draf jawaban</div>
+          <div class="muted small">Menampilkan seluruh baris data tanpa terpotong · Klik <b>Edit / Jawab</b> untuk memperbarui status, PIC, atau jawaban</div>
         </div>
         <a href="#/input" class="btn primary">+ Tambah Pertanyaan</a>
       </div>
-      ${renderQueryTable(list)}
+      ${renderQueryTable(list, true)}
     </section>
   `;
 }
 
-function renderQueryTable(list) {
+function renderQueryTable(list, paginate = false) {
   if (!list.length) return '<p class="muted">Tidak ada pertanyaan yang cocok dengan filter saat ini.</p>';
+  const totalPages = paginate ? Math.max(1, Math.ceil(list.length / ui.pageSize)) : 1;
+  if (ui.page > totalPages) ui.page = totalPages;
+  const slice = paginate ? list.slice((ui.page - 1) * ui.pageSize, ui.page * ui.pageSize) : list;
+
+  const pager = (paginate && totalPages > 1) ? `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px;flex-wrap:wrap;gap:10px;">
+      <div class="muted small">Menampilkan ${(ui.page - 1) * ui.pageSize + 1}–${Math.min(ui.page * ui.pageSize, list.length)} dari <b>${list.length}</b> pertanyaan</div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn sm" data-act="page-prev" ${ui.page <= 1 ? 'disabled' : ''}>← Sebelumnya</button>
+        <span class="pill neutral">Hal ${ui.page} / ${totalPages}</span>
+        <button class="btn sm" data-act="page-next" ${ui.page >= totalPages ? 'disabled' : ''}>Berikutnya →</button>
+      </div>
+    </div>` : '';
+
   return `<div class="scroll"><table class="tbl">
     <thead>
       <tr>
@@ -308,9 +354,10 @@ function renderQueryTable(list) {
       </tr>
     </thead>
     <tbody>
-      ${list.map((q) => {
+      ${slice.map((q) => {
         const od = isOverdue(q);
         const soon = isDueSoon(q);
+        const cleanTheme = stripTaxonomyCode(q.theme);
         const stBadge = q.status === 'Answered'
           ? `<span class="pill ok">✓ Answered</span>`
           : od
@@ -321,21 +368,21 @@ function renderQueryTable(list) {
         return `<tr class="${od ? 'overdue-row' : ''}">
           <td>
             <div class="b">${esc(q.id)}</div>
-            <span class="pill ${q.pillar === 'E&S' ? 'info' : 'navy'}" style="margin-top:4px;">${esc(q.pillar)}</span>
+            <div style="margin-top:4px;">${pillarBadge(q.pillar)}</div>
           </td>
           <td>
             <div class="b">${esc(q.investor)}</div>
             <div class="muted small">${esc(q.investorType || 'Investor')}</div>
           </td>
           <td style="white-space:nowrap;">${esc(q.date)}</td>
-          <td style="max-width:380px;">
-            <div class="small b" style="color:var(--teal-dark);margin-bottom:3px;">${esc(q.theme)}</div>
+          <td style="max-width:400px;">
+            <div class="small b" style="color:var(--teal-dark);margin-bottom:3px;">${esc(cleanTheme)}</div>
             <div>${esc(q.question)}</div>
-            ${q.answer ? `<div class="small muted" style="margin-top:6px;background:#F8FAFC;padding:6px 8px;border-radius:6px;"><b>Jawaban:</b> ${esc(q.answer)}</div>` : ''}
+            ${q.answer ? `<div class="small muted" style="margin-top:6px;background:#F8FAFC;padding:6px 8px;border-radius:6px;"><b>Jawaban:</b> ${esc(q.answer.length > 220 ? q.answer.slice(0, 217) + '…' : q.answer)}</div>` : ''}
           </td>
           <td>
             <div class="b">${esc(q.pic)}</div>
-            <div class="muted small">${esc(q.picEmail || '')}</div>
+            <div class="muted small">${esc(q.sourceSheet || '')}</div>
           </td>
           <td style="white-space:nowrap;">
             <div class="${od ? 'b' : ''}" style="color:${od ? 'var(--red)' : soon ? '#B45309' : 'inherit'}">${esc(q.deadline || '–')}</div>
@@ -351,25 +398,25 @@ function renderQueryTable(list) {
         </tr>`;
       }).join('')}
     </tbody>
-  </table></div>`;
+  </table></div>${pager}`;
 }
 
 // ---------------- VIEW 3: INPUT & IMPORT DATA ----------------
 function viewInput() {
-  const allThemes = [...ES_THEMES, ...GOV_THEMES.map((g) => `${g.code} - ${g.name}`)];
+  const allThemes = [...new Set([...ENV_THEMES, ...SOC_THEMES, ...GOV_THEMES])];
   return `
     <div class="grid-2">
       <section class="card">
         <div class="card-head">
           <div>
-            <h2>1. Import dari Excel (.xlsx)</h2>
-            <div class="muted small">Unggah file master Excel E&amp;S atau Governance (kolom terdeteksi otomatis)</div>
+            <h2>1. Import / Tambah dari Excel (.xlsx)</h2>
+            <div class="muted small">Mendukung 100% struktur <i>Dashboard_Investor_Queries</i> &amp; <i>Investor &amp; CRA Main Contact Database</i></div>
           </div>
         </div>
         <label class="drop" id="drop-excel">
           <div style="font-size:24px;">📊</div>
           <b>Klik atau Seret File Excel (.xlsx / .xls / .csv)</b>
-          <span class="muted small">Mendukung file <i>Dashboard_Investor_Queries</i> &amp; <i>Investor &amp; CRA Database</i></span>
+          <span class="muted small">Otomatis memisahkan Environment, Social, Governance &amp; menghapus kode T0x</span>
           <input type="file" id="file-excel" accept=".xlsx,.xls,.csv" hidden>
         </label>
       </section>
@@ -384,7 +431,7 @@ function viewInput() {
         <label class="drop" id="drop-word">
           <div style="font-size:24px;">📝</div>
           <b>Klik atau Seret File Microsoft Word (.docx)</b>
-          <span class="muted small">Sistem otomatis mengelompokkan tema &amp; menyarankan PIC penjawab</span>
+          <span class="muted small">Sistem otomatis mengelompokkan ke E / S / G &amp; menyarankan PIC penjawab</span>
           <input type="file" id="file-word" accept=".docx" hidden>
         </label>
       </section>
@@ -422,11 +469,12 @@ function viewInput() {
             <input type="date" id="m-deadline" value="${new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10)}" required>
           </div>
           <div class="fld">
-            <label>Pilar (Auto-Detect atau Pilih)</label>
+            <label>Pilar (E / S / G)</label>
             <select id="m-pillar">
               <option value="Auto">Auto-Detect dari Teks</option>
-              <option value="E&S">Environmental &amp; Social (E&amp;S)</option>
-              <option value="Governance">Governance</option>
+              <option value="Environment">Environment (E)</option>
+              <option value="Social">Social (S)</option>
+              <option value="Governance">Governance (G)</option>
             </select>
           </div>
           <div class="fld">
@@ -476,7 +524,7 @@ function renderWordPreviewCard() {
           ${wp.items.map((it, idx) => `<tr>
             <td><input type="checkbox" ${it.selected ? 'checked' : ''} data-wp-idx="${idx}"></td>
             <td><input type="text" value="${esc(it.question)}" data-wp-text="${idx}" style="width:100%;min-width:300px;"></td>
-            <td><span class="pill ${it.pillar === 'E&S' ? 'info' : 'navy'}">${esc(it.pillar)}</span></td>
+            <td>${pillarBadge(it.pillar)}</td>
             <td class="small">${esc(it.theme)}</td>
             <td class="small b">${esc(it.pic)}</td>
           </tr>`).join('')}
@@ -526,11 +574,11 @@ function viewSettings() {
     </section>
 
     <section class="card">
-      <div class="card-head"><h2>Cadangan &amp; Reset Database Lokal</h2></div>
+      <div class="card-head"><h2>Cadangan &amp; Reset Database Lengkap (${S.queries.length} Baris)</h2></div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
         <button class="btn" data-act="backup-json">Unduh Backup (.json)</button>
         <label class="btn">Pulihkan Backup (.json)<input type="file" id="restore-json" accept=".json" hidden></label>
-        <button class="btn danger" data-act="reset-db">Reset ke Data Contoh 2026</button>
+        <button class="btn danger" data-act="reset-db">Reset ke Master Excel Awal (${S.queries.length} Baris)</button>
       </div>
     </section>
   `;
@@ -541,7 +589,7 @@ function renderEditModal() {
   if (!ui.editId) return '';
   const q = S.queries.find((x) => x.id === ui.editId);
   if (!q) return '';
-  const allThemes = [...ES_THEMES, ...GOV_THEMES.map((g) => `${g.code} - ${g.name}`)];
+  const allThemes = [...new Set([...ENV_THEMES, ...SOC_THEMES, ...GOV_THEMES])];
   return `<div class="modal-backdrop" id="modal-bg">
     <div class="modal">
       <div class="modal-head">
@@ -552,14 +600,15 @@ function renderEditModal() {
         <div class="form-grid" style="margin-bottom:12px;">
           <div class="fld"><label>Pilar</label>
             <select id="e-pillar">
-              <option value="E&S" ${q.pillar === 'E&S' ? 'selected' : ''}>E&amp;S</option>
-              <option value="Governance" ${q.pillar === 'Governance' ? 'selected' : ''}>Governance</option>
+              <option value="Environment" ${q.pillar === 'Environment' ? 'selected' : ''}>Environment (E)</option>
+              <option value="Social" ${q.pillar === 'Social' ? 'selected' : ''}>Social (S)</option>
+              <option value="Governance" ${q.pillar === 'Governance' ? 'selected' : ''}>Governance (G)</option>
             </select>
           </div>
           <div class="fld"><label>Status Jawaban</label>
             <select id="e-status">
               <option value="Pending" ${q.status === 'Pending' ? 'selected' : ''}>Pending (Belum Dijawab)</option>
-              <option value="In Progress" ${q.status === 'In Progress' ? 'selected' : ''}>In Progress (Sedang Direview)</option>
+              <option value="In Progress" ${q.status === 'In Progress' ? 'selected' : ''}>In Progress (Draft / Review)</option>
               <option value="Answered" ${q.status === 'Answered' ? 'selected' : ''}>Answered (Sudah Dijawab)</option>
             </select>
           </div>
@@ -572,7 +621,7 @@ function renderEditModal() {
         </div>
         <div class="fld" style="margin-bottom:12px;">
           <label>Tema</label>
-          <input type="text" id="e-theme" list="theme-options" value="${esc(q.theme)}">
+          <input type="text" id="e-theme" list="theme-options" value="${esc(stripTaxonomyCode(q.theme))}">
           <datalist id="theme-options">${allThemes.map((t) => `<option value="${esc(t)}">`).join('')}</datalist>
         </div>
         <div class="fld" style="margin-bottom:12px;">
@@ -619,8 +668,8 @@ function renderReminderModal() {
 
   const bulletList = targetItems.map((q, idx) => (
     isEN
-      ? `${idx + 1}. [${q.id} | ${q.investor} | Deadline: ${q.deadline}${isOverdue(q) ? ' - OVERDUE' : ''}]\n   Topic: ${q.theme}\n   Question: ${q.question}`
-      : `${idx + 1}. [${q.id} | ${q.investor} | Deadline: ${q.deadline}${isOverdue(q) ? ' - LEWAT DEADLINE' : ''}]\n   Tema: ${q.theme}\n   Pertanyaan: ${q.question}`
+      ? `${idx + 1}. [${q.id} | ${q.investor} | Deadline: ${q.deadline}${isOverdue(q) ? ' - OVERDUE' : ''}]\n   Topic: ${stripTaxonomyCode(q.theme)}\n   Question: ${q.question}`
+      : `${idx + 1}. [${q.id} | ${q.investor} | Deadline: ${q.deadline}${isOverdue(q) ? ' - LEWAT DEADLINE' : ''}]\n   Tema: ${stripTaxonomyCode(q.theme)}\n   Pertanyaan: ${q.question}`
   )).join('\n\n');
 
   const body = isEN
@@ -681,8 +730,10 @@ document.addEventListener('click', async (e) => {
   if (!btn) return;
   const act = btn.dataset.act, v = btn.dataset.v;
 
-  if (act === 'set-pillar') { ui.pillar = v; render(); }
-  else if (act === 'clear-filters') { ui.year = 'ALL'; ui.quarter = 'ALL'; ui.status = 'ALL'; ui.search = ''; render(); }
+  if (act === 'set-pillar') { ui.pillar = v; ui.page = 1; render(); }
+  else if (act === 'page-prev') { if (ui.page > 1) { ui.page--; render(); } }
+  else if (act === 'page-next') { ui.page++; render(); }
+  else if (act === 'clear-filters') { ui.source = 'ALL'; ui.year = 'ALL'; ui.quarter = 'ALL'; ui.status = 'ALL'; ui.search = ''; ui.page = 1; render(); }
   else if (act === 'edit-query') { ui.editId = v; render(); }
   else if (act === 'close-modal') { ui.editId = null; ui.reminderPic = null; render(); }
   else if (act === 'open-reminder') { ui.reminderPic = v; render(); }
@@ -721,22 +772,25 @@ document.addEventListener('click', async (e) => {
       if (!it.selected) return;
       const qText = document.querySelector(`[data-wp-text="${idx}"]`).value.trim();
       if (!qText) return;
-      const prefix = it.pillar === 'E&S' ? 'Q' : 'G';
+      const prefix = it.pillar === 'Environment' ? 'E' : it.pillar === 'Social' ? 'S' : 'G';
       S.queries.unshift({
         id: `${prefix}${Math.floor(100 + Math.random() * 900)}`,
         pillar: it.pillar,
         investor: inv,
         investorType: 'Investor',
         date,
-        theme: it.theme,
-        concern: it.concern,
+        theme: stripTaxonomyCode(it.theme),
+        subtopic: '',
+        posisi: '',
         question: qText,
         pic: it.pic,
         picEmail: '',
         deadline,
         status: 'Pending',
         answer: '',
-        answeredDate: ''
+        answeredDate: '',
+        sourceSheet: 'Word Import',
+        includeFlag: 'Include'
       });
       added++;
     });
@@ -764,7 +818,7 @@ document.addEventListener('click', async (e) => {
   }
   else if (act === 'backup-json') { exportJsonBackup(S); }
   else if (act === 'reset-db') {
-    if (confirm('Kembalikan data ke contoh awal 2026?')) { S = resetToSeed(); toast('Data di-reset.'); }
+    if (confirm('Kembalikan database ke master lengkap dari kedua file Excel?')) { S = resetToSeed(); toast('Database dipulihkan ke master lengkap.'); }
   }
 });
 
@@ -772,6 +826,7 @@ document.addEventListener('change', async (e) => {
   const t = e.target;
   if (t.dataset.filter) {
     ui[t.dataset.filter] = t.value;
+    ui.page = 1;
     render();
     return;
   }
@@ -789,11 +844,14 @@ document.addEventListener('change', async (e) => {
     try {
       const rows = await parseExcelFile(t.files[0]);
       if (!rows.length) { toast('Tidak ditemukan baris pertanyaan valid di file Excel.'); return; }
-      S.queries = [...rows, ...S.queries];
+      // Deduplikasi berdasarkan id + question
+      const existingKeys = new Set(S.queries.map((x) => `${x.investor}||${x.question.slice(0, 60)}`));
+      const fresh = rows.filter((x) => !existingKeys.has(`${x.investor}||${x.question.slice(0, 60)}`));
+      S.queries = [...fresh, ...S.queries];
       saveState(S);
       ui.route = 'dashboard';
       location.hash = '#/dashboard';
-      toast(`Berhasil mengimpor ${rows.length} pertanyaan dari Excel!`);
+      toast(`Selesai! ${fresh.length} baris baru ditambahkan (${rows.length - fresh.length} duplikat dilewati).`);
     } catch (err) {
       toast('Gagal membaca Excel: ' + err.message);
     }
@@ -832,6 +890,7 @@ document.addEventListener('change', async (e) => {
 document.addEventListener('input', (e) => {
   if (e.target.dataset.filter === 'search') {
     ui.search = e.target.value;
+    ui.page = 1;
     render();
   }
 });
@@ -845,7 +904,7 @@ document.addEventListener('submit', (e) => {
     const deadline = document.getElementById('m-deadline').value;
     const prefPillar = document.getElementById('m-pillar').value;
     const prefPic = document.getElementById('m-pic').value;
-    const prefTheme = document.getElementById('m-theme').value;
+    const prefTheme = stripTaxonomyCode(document.getElementById('m-theme').value);
     const rawLines = document.getElementById('m-questions').value
       .split(/\r?\n+/)
       .map((l) => l.replace(/^[\s\d\.\-\*\)]+/, '').trim())
@@ -854,7 +913,7 @@ document.addEventListener('submit', (e) => {
     rawLines.forEach((qText) => {
       const cls = autoClassify(qText + ' ' + prefTheme, prefPillar);
       const pillar = prefPillar === 'Auto' ? cls.pillar : prefPillar;
-      const prefix = pillar === 'E&S' ? 'Q' : 'G';
+      const prefix = pillar === 'Environment' ? 'E' : pillar === 'Social' ? 'S' : 'G';
       S.queries.unshift({
         id: `${prefix}${Math.floor(100 + Math.random() * 900)}`,
         pillar,
@@ -862,14 +921,17 @@ document.addEventListener('submit', (e) => {
         investorType,
         date,
         theme: prefTheme || cls.theme,
-        concern: cls.concern,
+        subtopic: '',
+        posisi: '',
         question: qText,
         pic: prefPic === 'AUTO' ? cls.pic : prefPic,
         picEmail: '',
         deadline,
         status: 'Pending',
         answer: '',
-        answeredDate: ''
+        answeredDate: '',
+        sourceSheet: 'Manual Input',
+        includeFlag: 'Include'
       });
     });
     saveState(S);
@@ -885,7 +947,7 @@ document.addEventListener('submit', (e) => {
     q.status = document.getElementById('e-status').value;
     q.pic = document.getElementById('e-pic').value.trim();
     q.deadline = document.getElementById('e-deadline').value;
-    q.theme = document.getElementById('e-theme').value.trim();
+    q.theme = stripTaxonomyCode(document.getElementById('e-theme').value.trim());
     q.question = document.getElementById('e-question').value.trim();
     q.answer = document.getElementById('e-answer').value.trim();
     if (q.status === 'Answered' && !q.answeredDate) q.answeredDate = todayStr();
