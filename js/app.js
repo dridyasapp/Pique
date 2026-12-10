@@ -1,6 +1,31 @@
-import { loadState, saveState, resetToSeed, exportJsonBackup } from './store.js';
-import { ENV_THEMES, SOC_THEMES, GOV_THEMES, autoClassify, stripTaxonomyCode } from './classifier.js';
-import { parseExcelFile, parseWordFile, exportToExcel, exportToPpt } from './io.js';
+import { loadState, saveState, resetToSeed, exportJsonBackup } from './store.js?v=3.3';
+import * as Classifier from './classifier.js?v=3.3';
+
+const ENV_THEMES = Classifier.ENV_THEMES || [
+  'Bisnis Rendah Karbon & Capex',
+  'Target & Roadmap Dekarbonisasi (Scope 1&2)',
+  'Scope 3 & Emisi Produk',
+  'Risiko Iklim & Analisis Skenario',
+  'Biodiversitas & Nature',
+  'ESG Strategy & Stakeholder Engagement'
+];
+const SOC_THEMES = Classifier.SOC_THEMES || [
+  'Just Transition & Tenaga Kerja',
+  'Komunitas & Mekanisme Keluhan',
+  'HSSE Policies / Commitment / Risk & Mitigation',
+  'Safety Incidents',
+  'Worker Welfare & Wellbeing',
+  'CSR & Community Engagement'
+];
+const GOV_THEMES = Classifier.GOV_THEMES || [
+  'Governance, Assurance & Insentif',
+  'Corruption',
+  'Corporate Ethics',
+  'Legal Lawsuits'
+];
+const stripTaxonomyCode = Classifier.stripTaxonomyCode || ((str) => String(str || '').replace(/^T\d+\s*[-–:]\s*/i, '').trim());
+const autoClassify = Classifier.autoClassify || ((text, pref) => ({ pillar: pref === 'Auto' ? 'Environment' : pref, theme: ENV_THEMES[5], pic: 'Sustainability & Decarbonization' }));
+import { parseExcelFile, parseWordFile, exportToExcel, exportToPpt } from './io.js?v=3.3';
 import {
   initOneDriveHandle,
   getOneDriveStatus,
@@ -9,13 +34,14 @@ import {
   readStateFromOneDrive,
   writeStateToOneDrive,
   clearSavedOneDriveHandle
-} from './onedrive-sync.js';
+} from './onedrive-sync.js?v=3.3';
 
 
 let S = loadState();
 const ui = {
   route: 'dashboard',
   pillar: 'ALL',       // ALL | Environment | Social | Governance
+  theme: 'ALL',        // ALL | <clean taxonomy theme>
   source: 'ALL',       // ALL | <sourceSheet>
   year: 'ALL',         // ALL | 2026 | 2025 | 2024 | ...
   quarter: 'ALL',      // ALL | Q1 (Jan-Mar) | Q2 (YTD Jan-Jun) | Q3 (YTD Jan-Sep) | Q4 (FY Jan-Des)
@@ -82,9 +108,25 @@ function getAvailableSources() {
   return Object.entries(map).map(([name, count]) => ({ name, count }));
 }
 
+
+function getAvailableThemes() {
+  const map = {};
+  S.queries.forEach((q) => {
+    if (ui.pillar !== 'ALL' && q.pillar !== ui.pillar) return;
+    if (ui.source !== 'ALL' && (q.sourceSheet || 'Lainnya') !== ui.source) return;
+    if (ui.year !== 'ALL' && (!q.date || !q.date.startsWith(ui.year))) return;
+    const t = stripTaxonomyCode(q.theme) || 'Lainnya';
+    map[t] = (map[t] || 0) + 1;
+  });
+  return Object.entries(map)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([name, count]) => ({ name, count }));
+}
+
 function getFilteredQueries(ignorePillar = false) {
   return S.queries.filter((q) => {
     if (!ignorePillar && ui.pillar !== 'ALL' && q.pillar !== ui.pillar) return false;
+    if (ui.theme !== 'ALL' && stripTaxonomyCode(q.theme) !== ui.theme) return false;
     if (ui.source !== 'ALL' && (q.sourceSheet || 'Lainnya') !== ui.source) return false;
     if (ui.year !== 'ALL' && (!q.date || !q.date.startsWith(ui.year))) return false;
     // Filter Kuartal Akumulasi (YTD Cumulative):
@@ -112,6 +154,7 @@ function getFilteredQueries(ignorePillar = false) {
 function periodLabel() {
   const parts = [];
   if (ui.source !== 'ALL') parts.push(ui.source);
+  if (ui.theme !== 'ALL') parts.push(ui.theme);
   if (ui.quarter !== 'ALL') {
     const qLbl = ui.quarter === 'Q1' ? 'Q1 (Jan–Mar)' : ui.quarter === 'Q2' ? 'Q1–Q2 YTD (Jan–Jun)' : ui.quarter === 'Q3' ? 'Q1–Q3 YTD (Jan–Sep)' : 'Q1–Q4 FY (Jan–Des)';
     parts.push(qLbl);
@@ -190,12 +233,17 @@ function renderHeader() {
 function renderFilterBar() {
   const years = getAvailableYears();
   const sources = getAvailableSources();
+  const themes = getAvailableThemes();
   return `<div class="filter-bar">
     <div class="filter-group">
       <span class="filter-label">Filter:</span>
       <select data-filter="source" title="Sumber Dataset">
         <option value="ALL" ${ui.source === 'ALL' ? 'selected' : ''}>Semua Dataset (${S.queries.length})</option>
         ${sources.map((s) => `<option value="${esc(s.name)}" ${ui.source === s.name ? 'selected' : ''}>${esc(s.name)} (${s.count})</option>`).join('')}
+      </select>
+      <select data-filter="theme" title="Filter Taksonomi / Topik" style="max-width:240px;">
+        <option value="ALL" ${ui.theme === 'ALL' ? 'selected' : ''}>Semua Topik / Taksonomi (${themes.length})</option>
+        ${themes.map((t) => `<option value="${esc(t.name)}" ${ui.theme === t.name ? 'selected' : ''}>${esc(t.name)} (${t.count})</option>`).join('')}
       </select>
       <select data-filter="year">
         <option value="ALL" ${ui.year === 'ALL' ? 'selected' : ''}>Semua Tahun</option>
@@ -218,8 +266,8 @@ function renderFilterBar() {
       </select>
     </div>
     <div class="filter-group">
-      <input type="text" placeholder="Cari pertanyaan, investor, tema, PIC..." value="${esc(ui.search)}" data-filter="search" style="min-width:220px;">
-      ${(ui.source !== 'ALL' || ui.year !== 'ALL' || ui.quarter !== 'ALL' || ui.status !== 'ALL' || ui.search) ? `<button class="btn sm ghost" data-act="clear-filters">Reset</button>` : ''}
+      <input type="text" id="global-search" placeholder="Cari pertanyaan, investor, tema, PIC..." value="${esc(ui.search)}" data-filter="search" style="min-width:220px;">
+      ${(ui.source !== 'ALL' || ui.theme !== 'ALL' || ui.year !== 'ALL' || ui.quarter !== 'ALL' || ui.status !== 'ALL' || ui.search) ? `<button class="btn sm ghost" data-act="clear-filters">Reset</button>` : ''}
     </div>
   </div>`;
 }
@@ -383,8 +431,9 @@ function viewDashboard() {
           ${topThemes.slice(0, 8).map((t, idx) => {
             const pct = Math.max(5, Math.round((t.count / topThemes[0].count) * 100));
             const cls = idx === 0 ? 'top1' : idx === 1 ? 'top2' : '';
-            return `<div class="hbar-row" title="${esc(t.theme)} (${t.count} pertanyaan, ${t.invs.size} investor)">
-              <div class="hbar-lbl">${esc(t.theme)}</div>
+            const isSelectedTheme = ui.theme === t.theme;
+            return `<div class="hbar-row" data-act="toggle-theme" data-v="${esc(t.theme)}" style="cursor:pointer;${isSelectedTheme ? 'background:#FEF3C7;border-radius:8px;padding:3px 6px;' : ''}" title="Klik untuk filter topik: ${esc(t.theme)}">
+              <div class="hbar-lbl">${isSelectedTheme ? '✓ ' : ''}${esc(t.theme)}</div>
               <div class="hbar-track"><div class="hbar-fill ${cls}" style="width:${pct}%"></div></div>
               <div class="hbar-num">${t.count} <span class="muted small">(${t.invs.size})</span></div>
             </div>`;
@@ -1006,6 +1055,12 @@ function renderReminderModal() {
 
 // ---------------- RENDER & EVENT HANDLERS ----------------
 function render() {
+  const active = document.activeElement;
+  const keepSearchFocus = active && active.id === 'global-search';
+  const selStart = keepSearchFocus ? active.selectionStart : null;
+  const selEnd = keepSearchFocus ? active.selectionEnd : null;
+  const scrollY = window.scrollY;
+
   const view = {
     dashboard: viewDashboard,
     longlist: viewLonglist,
@@ -1019,6 +1074,17 @@ function render() {
     + renderEngagementModal()
     + renderReminderModal()
     + (ui.toast ? `<div class="toast">${esc(ui.toast)}</div>` : '');
+
+  if (keepSearchFocus) {
+    const inp = document.getElementById('global-search');
+    if (inp) {
+      inp.focus();
+      if (selStart !== null && selEnd !== null) {
+        try { inp.setSelectionRange(selStart, selEnd); } catch (_) {}
+      }
+    }
+  }
+  window.scrollTo(0, scrollY);
 }
 
 document.addEventListener('click', async (e) => {
@@ -1027,10 +1093,11 @@ document.addEventListener('click', async (e) => {
   if (!btn) return;
   const act = btn.dataset.act, v = btn.dataset.v;
 
-  if (act === 'set-pillar') { ui.pillar = v; ui.page = 1; render(); }
+  if (act === 'set-pillar') { ui.pillar = v; ui.theme = 'ALL'; ui.page = 1; render(); }
+  else if (act === 'toggle-theme') { ui.theme = (ui.theme === v ? 'ALL' : v); ui.page = 1; render(); }
   else if (act === 'page-prev') { if (ui.page > 1) { ui.page--; render(); } }
   else if (act === 'page-next') { ui.page++; render(); }
-  else if (act === 'clear-filters') { ui.source = 'ALL'; ui.year = 'ALL'; ui.quarter = 'ALL'; ui.status = 'ALL'; ui.search = ''; ui.page = 1; render(); }
+  else if (act === 'clear-filters') { ui.source = 'ALL'; ui.theme = 'ALL'; ui.year = 'ALL'; ui.quarter = 'ALL'; ui.status = 'ALL'; ui.search = ''; ui.page = 1; render(); }
   else if (act === 'edit-query') { ui.editId = v; render(); }
   else if (act === 'close-modal') { ui.editId = null; ui.reminderPic = null; ui.engModalId = null; render(); }
   else if (act === 'open-reminder') { ui.reminderPic = v; render(); }
