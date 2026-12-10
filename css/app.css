@@ -248,3 +248,26 @@ table.tbl tr.overdue-row td { background: #FFFBFB; }
   padding: 12px 18px; border-radius: 10px; font-weight: 600; font-size: 13px;
   box-shadow: 0 10px 25px rgba(0,0,0,0.2); z-index: 200; border-left: 4px solid var(--gold);
 }
+
+
+/* v3.0 additions: History Dataset, Engagement Reminders, Selection & Bulk Delete */
+.badge-eng { background: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; }
+.badge-eng.done { background: var(--green-bg); color: var(--green); border-color: #A7F3D0; }
+.bulk-bar {
+  background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 10px;
+  padding: 10px 14px; margin-bottom: 12px; display: flex; align-items: center;
+  justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.eng-card {
+  border-left: 4px solid var(--gold); background: #FFFDF7;
+}
+
+
+/* v3.1 OneDrive Sync Bar */
+.od-bar {
+  background: #F0F9FF; border: 1px solid #BAE6FD; border-radius: var(--radius);
+  padding: 10px 16px; margin-bottom: 14px; display: flex; align-items: center;
+  justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.od-bar.linked { background: #ECFDF5; border-color: #A7F3D0; }
+.od-status { display: flex; align-items: center; gap: 8px; font-size: 13px; }
