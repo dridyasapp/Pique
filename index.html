@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Investor Q&amp;A Tracker &amp; Dashboard · PT Pertamina (Persero)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/app.css?v=1.0">
+  <!-- Client-side libraries via CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mammoth@1.6.0/mammoth.browser.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js"></script>
+</head>
+<body>
+  <div id="app"></div>
+  <script>
+    window.addEventListener('error', function(e) {
+      const app = document.getElementById('app');
+      if (app && !app.innerHTML.trim()) {
+        app.innerHTML = '<div style="padding:24px;font-family:sans-serif;color:#991B1B;background:#FEF2F2;border:1px solid #FCA5A5;margin:20px;border-radius:12px;"><h3>Terjadi Kesalahan Muat Aplikasi</h3><p>' + (e.message || 'Gagal memuat modul.') + '</p></div>';
+      }
+    });
+  </script>
+  <script type="module" src="js/app.js?v=1.0"></script>
+</body>
+</html>
