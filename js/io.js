@@ -1,7 +1,7 @@
 import { autoClassify, normalizeDate, stripTaxonomyCode } from './classifier.js';
 
 // 1. Parse Dual-Format Excel (.xlsx / .xls / .csv) tanpa kehilangan 1 baris pun
-export async function parseExcelFile(file) {
+export async function parseExcelFile(file, uploadBatchId = '') {
   const buf = await file.arrayBuffer();
   const wb = window.XLSX.read(buf, { type: 'array', cellDates: true });
   const imported = [];
@@ -109,7 +109,7 @@ export async function parseExcelFile(file) {
         status,
         answer: rawAnswer,
         answeredDate: status === 'Answered' ? (resDate || date) : '',
-        sourceSheet: sheetName,
+        sourceSheet: `${sheetName} (${file.name.replace(/\.[^.]+$/, '')})`, uploadBatchId,
         includeFlag: incFlag
       });
     }
@@ -203,7 +203,7 @@ export function exportToExcel(queries, meta) {
     'Status': q.status,
     'Tanggal Dijawab': q.answeredDate || '',
     'Jawaban / Tanggapan': q.answer || '',
-    'Sumber Data': q.sourceSheet || ''
+    'Reminder Engagement': q.engagementDate ? `${q.engagementDate} (${q.engagementTitle || 'Meeting/Follow-up'}) [${q.engagementStatus || 'Scheduled'}]` : '', 'Sumber Data': q.sourceSheet || ''
   }));
   const wsMaster = window.XLSX.utils.json_to_sheet(masterData);
   wsMaster['!cols'] = [
