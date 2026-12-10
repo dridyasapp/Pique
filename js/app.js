@@ -1,22 +1,34 @@
 import { loadState, saveState, resetToSeed, exportJsonBackup } from './store.js';
-import { ENV_THEMES, SOC_THEMES, GOV_THEMES } from './seed.js';
-import { autoClassify, stripTaxonomyCode } from './classifier.js';
+import { ENV_THEMES, SOC_THEMES, GOV_THEMES, autoClassify, stripTaxonomyCode } from './classifier.js';
 import { parseExcelFile, parseWordFile, exportToExcel, exportToPpt } from './io.js';
+import {
+  initOneDriveHandle,
+  getOneDriveStatus,
+  linkNewOneDriveFile,
+  openExistingOneDriveFile,
+  readStateFromOneDrive,
+  writeStateToOneDrive,
+  clearSavedOneDriveHandle
+} from './onedrive-sync.js';
+
 
 let S = loadState();
 const ui = {
   route: 'dashboard',
   pillar: 'ALL',       // ALL | Environment | Social | Governance
-  source: 'ALL',       // ALL | ESG Tracker 2026 | Form Response Investor - ESG | Form Response CRA - ESG
+  source: 'ALL',       // ALL | <sourceSheet>
   year: 'ALL',         // ALL | 2026 | 2025 | 2024 | ...
-  quarter: 'ALL',      // ALL | Q1 | Q2 | Q3 | Q4
-  status: 'ALL',       // ALL | Answered | In Progress | Pending | OVERDUE
+  quarter: 'ALL',      // ALL | Q1 (Jan-Mar) | Q2 (YTD Jan-Jun) | Q3 (YTD Jan-Sep) | Q4 (FY Jan-Des)
+  status: 'ALL',       // ALL | Answered | In Progress | Pending | OVERDUE | ENGAGEMENT
   search: '',
   page: 1,
   pageSize: 50,
+  selectedIds: new Set(),
   editId: null,
   reminderPic: null,
   reminderLang: 'ID',
+  engModalId: null,    // ID pertanyaan untuk atur Engagement Reminder
+  engLang: 'ID',
   wordPreview: null,
   toast: null
 };
@@ -28,7 +40,7 @@ function toast(msg) {
   ui.toast = msg;
   render();
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => { ui.toast = null; render(); }, 4000);
+  toast._t = setTimeout(() => { ui.toast = null; render(); }, 4200);
 }
 
 function todayStr() {
@@ -45,6 +57,16 @@ function isDueSoon(q) {
   return diff >= 0 && diff <= 3;
 }
 
+function hasActiveEngagement(q) {
+  return Boolean(q.engagementDate) && q.engagementStatus !== 'Done';
+}
+
+function isEngagementDueSoon(q) {
+  if (!hasActiveEngagement(q)) return false;
+  const diff = (new Date(q.engagementDate) - new Date(todayStr())) / 86400000;
+  return diff <= 7; // Lewat jadwal atau H-7
+}
+
 function getAvailableYears() {
   const ys = new Set([String(new Date().getFullYear())]);
   S.queries.forEach((q) => { if (q.date && q.date.length >= 4) ys.add(q.date.slice(0, 4)); });
@@ -52,26 +74,35 @@ function getAvailableYears() {
 }
 
 function getAvailableSources() {
-  const ss = new Set();
-  S.queries.forEach((q) => { if (q.sourceSheet) ss.add(q.sourceSheet); });
-  return [...ss];
+  const map = {};
+  S.queries.forEach((q) => {
+    const k = q.sourceSheet || 'Lainnya';
+    map[k] = (map[k] || 0) + 1;
+  });
+  return Object.entries(map).map(([name, count]) => ({ name, count }));
 }
 
 function getFilteredQueries(ignorePillar = false) {
   return S.queries.filter((q) => {
     if (!ignorePillar && ui.pillar !== 'ALL' && q.pillar !== ui.pillar) return false;
-    if (ui.source !== 'ALL' && (q.sourceSheet || '') !== ui.source) return false;
+    if (ui.source !== 'ALL' && (q.sourceSheet || 'Lainnya') !== ui.source) return false;
     if (ui.year !== 'ALL' && (!q.date || !q.date.startsWith(ui.year))) return false;
+    // Filter Kuartal Akumulasi (YTD Cumulative):
+    // Q1 = Jan-Mar (bulan 1..3)
+    // Q2 = Q1 + Q2 (bulan 1..6)
+    // Q3 = Q1 + Q2 + Q3 (bulan 1..9)
+    // Q4 = Q1 + Q2 + Q3 + Q4 (bulan 1..12)
     if (ui.quarter !== 'ALL' && q.date) {
       const m = +q.date.slice(5, 7);
-      const qtr = m <= 3 ? 'Q1' : m <= 6 ? 'Q2' : m <= 9 ? 'Q3' : 'Q4';
-      if (qtr !== ui.quarter) return false;
+      const maxMonth = ui.quarter === 'Q1' ? 3 : ui.quarter === 'Q2' ? 6 : ui.quarter === 'Q3' ? 9 : 12;
+      if (m > maxMonth) return false;
     }
     if (ui.status === 'OVERDUE' && !isOverdue(q)) return false;
-    if (ui.status !== 'ALL' && ui.status !== 'OVERDUE' && q.status !== ui.status) return false;
+    if (ui.status === 'ENGAGEMENT' && !hasActiveEngagement(q)) return false;
+    if (ui.status !== 'ALL' && ui.status !== 'OVERDUE' && ui.status !== 'ENGAGEMENT' && q.status !== ui.status) return false;
     if (ui.search.trim()) {
       const s = ui.search.toLowerCase();
-      const hay = `${q.id} ${q.investor} ${q.theme} ${q.question} ${q.pic} ${q.answer}`.toLowerCase();
+      const hay = `${q.id} ${q.investor} ${q.theme} ${q.question} ${q.pic} ${q.answer} ${q.engagementTitle || ''} ${q.engagementNote || ''}`.toLowerCase();
       if (!hay.includes(s)) return false;
     }
     return true;
@@ -81,7 +112,10 @@ function getFilteredQueries(ignorePillar = false) {
 function periodLabel() {
   const parts = [];
   if (ui.source !== 'ALL') parts.push(ui.source);
-  if (ui.quarter !== 'ALL') parts.push(ui.quarter);
+  if (ui.quarter !== 'ALL') {
+    const qLbl = ui.quarter === 'Q1' ? 'Q1 (Jan–Mar)' : ui.quarter === 'Q2' ? 'Q1–Q2 YTD (Jan–Jun)' : ui.quarter === 'Q3' ? 'Q1–Q3 YTD (Jan–Sep)' : 'Q1–Q4 FY (Jan–Des)';
+    parts.push(qLbl);
+  }
   parts.push(ui.year === 'ALL' ? 'All Years' : ui.year);
   return parts.join(' · ');
 }
@@ -92,12 +126,47 @@ function pillarBadge(pillar) {
   return `<span class="pill navy">Governance (G)</span>`;
 }
 
+
+function renderOneDriveBar() {
+  const od = getOneDriveStatus();
+  if (!od.supported) {
+    return `<div class="od-bar">
+      <div class="od-status">
+        <span>☁️ <b>OneDrive Sync:</b> Gunakan Chrome/Edge di desktop untuk auto-save langsung ke folder OneDrive, atau gunakan tombol <b>Backup / Pulihkan (.json)</b> di Pengaturan.</span>
+      </div>
+    </div>`;
+  }
+  if (od.linked) {
+    const syncTime = od.lastSyncAt ? new Date(od.lastSyncAt).toLocaleTimeString('id-ID') : 'Siap';
+    return `<div class="od-bar linked">
+      <div class="od-status">
+        <span class="pill ok">☁️ OneDrive Terhubung</span>
+        <span>File: <b>${esc(od.fileName)}</b> · Auto-Save Aktif (Terakhir sinkron: ${esc(syncTime)})</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="btn sm primary" data-act="od-pull">🔄 Muat Terbaru dari OneDrive</button>
+        <button class="btn sm" data-act="od-push">💾 Paksa Simpan ke OneDrive</button>
+        <button class="btn sm ghost" data-act="od-unlink">Putuskan</button>
+      </div>
+    </div>`;
+  }
+  return `<div class="od-bar">
+    <div class="od-status">
+      <span>☁️ <b>OneDrive Private Sync:</b> Hubungkan ke folder OneDrive lokal agar setiap perubahan otomatis tersimpan &amp; sinkron lintas komputer.</span>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+      <button class="btn sm primary" data-act="od-open">📂 Buka File Master di OneDrive</button>
+      <button class="btn sm navy" data-act="od-create">＋ Buat File Master Baru di OneDrive</button>
+    </div>
+  </div>`;
+}
+
 // ---------------- HEADER & GLOBAL FILTERS ----------------
 function renderHeader() {
   const nav = [
     ['dashboard', 'Executive Dashboard'],
     ['longlist', 'Master Long List'],
-    ['input', '+ Input & Import Data'],
+    ['input', '+ Input & Dataset'],
     ['settings', 'Pengaturan PIC']
   ];
   return `<header class="top"><div class="wrap top-row">
@@ -124,31 +193,32 @@ function renderFilterBar() {
   return `<div class="filter-bar">
     <div class="filter-group">
       <span class="filter-label">Filter:</span>
-      <select data-filter="source" title="Sumber Dataset Excel">
+      <select data-filter="source" title="Sumber Dataset">
         <option value="ALL" ${ui.source === 'ALL' ? 'selected' : ''}>Semua Dataset (${S.queries.length})</option>
-        ${sources.map((s) => `<option value="${esc(s)}" ${ui.source === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+        ${sources.map((s) => `<option value="${esc(s.name)}" ${ui.source === s.name ? 'selected' : ''}>${esc(s.name)} (${s.count})</option>`).join('')}
       </select>
       <select data-filter="year">
         <option value="ALL" ${ui.year === 'ALL' ? 'selected' : ''}>Semua Tahun</option>
         ${years.map((y) => `<option value="${y}" ${ui.year === y ? 'selected' : ''}>Tahun ${y}</option>`).join('')}
       </select>
-      <select data-filter="quarter">
+      <select data-filter="quarter" title="Filter Kuartal Akumulatif (YTD)">
         <option value="ALL" ${ui.quarter === 'ALL' ? 'selected' : ''}>Semua Kuartal</option>
         <option value="Q1" ${ui.quarter === 'Q1' ? 'selected' : ''}>Q1 (Jan–Mar)</option>
-        <option value="Q2" ${ui.quarter === 'Q2' ? 'selected' : ''}>Q2 (Apr–Jun)</option>
-        <option value="Q3" ${ui.quarter === 'Q3' ? 'selected' : ''}>Q3 (Jul–Sep)</option>
-        <option value="Q4" ${ui.quarter === 'Q4' ? 'selected' : ''}>Q4 (Okt–Des)</option>
+        <option value="Q2" ${ui.quarter === 'Q2' ? 'selected' : ''}>Q2 · Akumulasi Q1+Q2 (Jan–Jun)</option>
+        <option value="Q3" ${ui.quarter === 'Q3' ? 'selected' : ''}>Q3 · Akumulasi Q1+Q2+Q3 (Jan–Sep)</option>
+        <option value="Q4" ${ui.quarter === 'Q4' ? 'selected' : ''}>Q4 · Akumulasi Q1–Q4 (Jan–Des)</option>
       </select>
       <select data-filter="status">
         <option value="ALL" ${ui.status === 'ALL' ? 'selected' : ''}>Semua Status</option>
         <option value="Answered" ${ui.status === 'Answered' ? 'selected' : ''}>✓ Answered</option>
         <option value="In Progress" ${ui.status === 'In Progress' ? 'selected' : ''}>⏳ In Progress / Draft</option>
         <option value="Pending" ${ui.status === 'Pending' ? 'selected' : ''}>● Pending</option>
-        <option value="OVERDUE" ${ui.status === 'OVERDUE' ? 'selected' : ''}>⚠ Overdue</option>
+        <option value="OVERDUE" ${ui.status === 'OVERDUE' ? 'selected' : ''}>⚠ Overdue Jawaban</option>
+        <option value="ENGAGEMENT" ${ui.status === 'ENGAGEMENT' ? 'selected' : ''}>📅 Ada Reminder Engagement</option>
       </select>
     </div>
     <div class="filter-group">
-      <input type="text" placeholder="Cari pertanyaan, investor, tema, PIC..." value="${esc(ui.search)}" data-filter="search" style="min-width:230px;">
+      <input type="text" placeholder="Cari pertanyaan, investor, tema, PIC..." value="${esc(ui.search)}" data-filter="search" style="min-width:220px;">
       ${(ui.source !== 'ALL' || ui.year !== 'ALL' || ui.quarter !== 'ALL' || ui.status !== 'ALL' || ui.search) ? `<button class="btn sm ghost" data-act="clear-filters">Reset</button>` : ''}
     </div>
   </div>`;
@@ -182,6 +252,7 @@ function viewDashboard() {
   const answered = list.filter((q) => q.status === 'Answered').length;
   const unanswered = total - answered;
   const overdueList = list.filter(isOverdue);
+  const engList = list.filter(hasActiveEngagement).sort((a, b) => (a.engagementDate || '').localeCompare(b.engagementDate || ''));
   const respRate = total ? Math.round((answered / total) * 100) : 0;
   const uniqueInv = new Set(list.map((q) => q.investor)).size;
 
@@ -212,19 +283,20 @@ function viewDashboard() {
   const pendingPics = Object.values(picPendingMap).sort((a, b) => b.overdue - a.overdue || b.count - a.count);
 
   return `
+    ${renderOneDriveBar()}
     ${renderFilterBar()}
     ${renderPillarTabs()}
 
     <div class="kpi-grid">
       <div class="kpi-card navy">
-        <div class="kpi-top">Total Pertanyaan Masuk</div>
+        <div class="kpi-top">Total Pertanyaan (${ui.quarter === 'ALL' ? 'Periode Aktif' : `Akumulasi ${ui.quarter}`})</div>
         <div class="kpi-hero"><span class="kpi-num">${total}</span><span class="kpi-unit">pertanyaan</span></div>
         <div class="kpi-sub"><b>${uniqueInv}</b> Investor/CRA · E: <b>${envCount}</b> | S: <b>${socCount}</b> | G: <b>${govCount}</b></div>
       </div>
       <div class="kpi-card green">
         <div class="kpi-top">Sudah Dijawab (Response Rate)</div>
         <div class="kpi-hero"><span class="kpi-num">${respRate}%</span><span class="kpi-unit">(${answered}/${total})</span></div>
-        <div class="kpi-sub"><b>${unanswered}</b> pertanyaan masih terbuka / draft</div>
+        <div class="kpi-sub"><b>${unanswered}</b> pertanyaan terbuka · <b>${engList.length}</b> jadwal engagement</div>
       </div>
       <div class="kpi-card gold">
         <div class="kpi-top">Topik Paling Banyak Ditanyakan</div>
@@ -232,11 +304,51 @@ function viewDashboard() {
         <div class="kpi-sub">${top1 ? `<b>${top1.count} pertanyaan</b> dari <b>${top1.invs.size}</b> institusi` : 'Belum ada data'}</div>
       </div>
       <div class="kpi-card ${overdueList.length ? 'red' : 'green'}">
-        <div class="kpi-top">Monitoring Deadline</div>
+        <div class="kpi-top">Monitoring Deadline Jawaban</div>
         <div class="kpi-hero"><span class="kpi-num" style="color:${overdueList.length ? 'var(--red)' : 'var(--green)'}">${overdueList.length}</span><span class="kpi-unit">overdue</span></div>
-        <div class="kpi-sub">${overdueList.length ? 'Segera kirim email reminder ke PIC' : 'Semua deadline aman terkendali'}</div>
+        <div class="kpi-sub">${overdueList.length ? 'Segera kirim email reminder ke PIC' : 'Semua deadline jawaban aman'}</div>
       </div>
     </div>
+
+    ${engList.length ? `
+    <section class="card eng-card">
+      <div class="card-head">
+        <div>
+          <h2>📅 Reminder Engagement &amp; Follow-Up Investor (${engList.length} Jadwal Aktif)</h2>
+          <div class="muted small">Daftar permintaan 1-on-1 meeting, update call, atau follow-up khusus yang diminta investor</div>
+        </div>
+      </div>
+      <div class="scroll"><table class="tbl">
+        <thead>
+          <tr><th>Target Tanggal</th><th>Investor / CRA</th><th>Agenda / Permintaan Engagement</th><th>PIC / Kontak</th><th>Status</th><th>Aksi</th></tr>
+        </thead>
+        <tbody>
+          ${engList.map((q) => {
+            const past = q.engagementDate < todayStr();
+            const soon = isEngagementDueSoon(q);
+            return `<tr>
+              <td style="white-space:nowrap;">
+                <div class="b" style="color:${past ? 'var(--red)' : soon ? '#B45309' : 'var(--navy)'}">${esc(q.engagementDate)}</div>
+                <div class="small muted">${past ? 'Lewat jadwal' : soon ? 'Segera (≤ 7 hari)' : 'Terjadwal'}</div>
+              </td>
+              <td><div class="b">${esc(q.investor)}</div><div class="muted small">${esc(q.id)} · ${esc(q.pillar)}</div></td>
+              <td>
+                <div class="b">${esc(q.engagementTitle || 'Follow-up / Engagement Request')}</div>
+                <div class="small muted">${esc(q.engagementNote || q.question.slice(0, 110))}</div>
+              </td>
+              <td><div class="b">${esc(q.pic)}</div><div class="muted small">${esc(q.engagementContact || '')}</div></td>
+              <td><span class="pill ${past ? 'bad' : 'warn'}">${esc(q.engagementStatus || 'Scheduled')}</span></td>
+              <td style="white-space:nowrap;">
+                <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                  <button class="btn sm navy" data-act="open-eng" data-v="${esc(q.id)}">📅 Kelola / Email</button>
+                  <button class="btn sm" data-act="done-eng" data-v="${esc(q.id)}">✓ Selesai</button>
+                </div>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table></div>
+    </section>` : ''}
 
     <div class="grid-2">
       <section class="card">
@@ -287,7 +399,7 @@ function viewDashboard() {
     <section class="card">
       <div class="card-head">
         <div>
-          <h2>Monitoring Pertanyaan Belum Terjawab &amp; Generator Email Reminder</h2>
+          <h2>Monitoring Pertanyaan Belum Terjawab &amp; Generator Email Reminder PIC</h2>
           <div class="muted small">Klik tombol PIC di bawah ini untuk membuat email reminder otomatis berisi daftar pertanyaan yang belum selesai</div>
         </div>
       </div>
@@ -309,15 +421,19 @@ function viewDashboard() {
 function viewLonglist() {
   const list = getFilteredQueries();
   return `
+    ${renderOneDriveBar()}
     ${renderFilterBar()}
     ${renderPillarTabs()}
     <section class="card">
       <div class="card-head">
         <div>
           <h2>Master Long List Pertanyaan Investor (${list.length})</h2>
-          <div class="muted small">Menampilkan seluruh baris data tanpa terpotong · Klik <b>Edit / Jawab</b> untuk memperbarui status, PIC, atau jawaban</div>
+          <div class="muted small">Centang beberapa baris untuk hapus massal, atau gunakan tombol <b>Edit</b>, <b>📅 Engagement</b>, dan <b>🗑 Hapus</b> di tiap baris</div>
         </div>
-        <a href="#/input" class="btn primary">+ Tambah Pertanyaan</a>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${list.length ? `<button class="btn danger" data-act="delete-filtered">🗑 Hapus Semua Hasil Filter (${list.length})</button>` : ''}
+          <a href="#/input" class="btn primary">+ Tambah Pertanyaan</a>
+        </div>
       </div>
       ${renderQueryTable(list, true)}
     </section>
@@ -330,6 +446,18 @@ function renderQueryTable(list, paginate = false) {
   if (ui.page > totalPages) ui.page = totalPages;
   const slice = paginate ? list.slice((ui.page - 1) * ui.pageSize, ui.page * ui.pageSize) : list;
 
+  const selectedCount = ui.selectedIds.size;
+  const bulkBar = selectedCount > 0 ? `
+    <div class="bulk-bar">
+      <div><b>${selectedCount}</b> pertanyaan dipilih</div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn sm" data-act="clear-select">Batal Pilih</button>
+        <button class="btn sm danger" data-act="delete-selected">🗑 Hapus ${selectedCount} Pertanyaan Terpilih</button>
+      </div>
+    </div>` : '';
+
+  const allOnPageSelected = slice.length > 0 && slice.every((q) => ui.selectedIds.has(q.id));
+
   const pager = (paginate && totalPages > 1) ? `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px;flex-wrap:wrap;gap:10px;">
       <div class="muted small">Menampilkan ${(ui.page - 1) * ui.pageSize + 1}–${Math.min(ui.page * ui.pageSize, list.length)} dari <b>${list.length}</b> pertanyaan</div>
@@ -340,14 +468,15 @@ function renderQueryTable(list, paginate = false) {
       </div>
     </div>` : '';
 
-  return `<div class="scroll"><table class="tbl">
+  return `${bulkBar}<div class="scroll"><table class="tbl">
     <thead>
       <tr>
+        <th style="width:32px;"><input type="checkbox" ${allOnPageSelected ? 'checked' : ''} data-act="toggle-page-select" title="Pilih semua di halaman ini"></th>
         <th>ID &amp; Pilar</th>
         <th>Investor / CRA</th>
         <th>Tgl Masuk</th>
         <th>Tema &amp; Pertanyaan</th>
-        <th>PIC Penjawab</th>
+        <th>PIC &amp; Engagement</th>
         <th>Deadline</th>
         <th>Status</th>
         <th>Aksi</th>
@@ -358,6 +487,7 @@ function renderQueryTable(list, paginate = false) {
         const od = isOverdue(q);
         const soon = isDueSoon(q);
         const cleanTheme = stripTaxonomyCode(q.theme);
+        const checked = ui.selectedIds.has(q.id);
         const stBadge = q.status === 'Answered'
           ? `<span class="pill ok">✓ Answered</span>`
           : od
@@ -365,7 +495,11 @@ function renderQueryTable(list, paginate = false) {
             : q.status === 'In Progress'
               ? `<span class="pill warn">⏳ In Progress</span>`
               : `<span class="pill neutral">● Pending</span>`;
+        const engBadge = q.engagementDate
+          ? `<div style="margin-top:5px;"><span class="pill badge-eng ${q.engagementStatus === 'Done' ? 'done' : ''}">📅 Eng: ${esc(q.engagementDate)} (${esc(q.engagementStatus || 'Scheduled')})</span></div>`
+          : '';
         return `<tr class="${od ? 'overdue-row' : ''}">
+          <td><input type="checkbox" ${checked ? 'checked' : ''} data-sel-id="${esc(q.id)}"></td>
           <td>
             <div class="b">${esc(q.id)}</div>
             <div style="margin-top:4px;">${pillarBadge(q.pillar)}</div>
@@ -375,10 +509,11 @@ function renderQueryTable(list, paginate = false) {
             <div class="muted small">${esc(q.investorType || 'Investor')}</div>
           </td>
           <td style="white-space:nowrap;">${esc(q.date)}</td>
-          <td style="max-width:400px;">
+          <td style="max-width:380px;">
             <div class="small b" style="color:var(--teal-dark);margin-bottom:3px;">${esc(cleanTheme)}</div>
             <div>${esc(q.question)}</div>
-            ${q.answer ? `<div class="small muted" style="margin-top:6px;background:#F8FAFC;padding:6px 8px;border-radius:6px;"><b>Jawaban:</b> ${esc(q.answer.length > 220 ? q.answer.slice(0, 217) + '…' : q.answer)}</div>` : ''}
+            ${q.answer ? `<div class="small muted" style="margin-top:6px;background:#F8FAFC;padding:6px 8px;border-radius:6px;"><b>Jawaban:</b> ${esc(q.answer.length > 200 ? q.answer.slice(0, 197) + '…' : q.answer)}</div>` : ''}
+            ${engBadge}
           </td>
           <td>
             <div class="b">${esc(q.pic)}</div>
@@ -390,9 +525,11 @@ function renderQueryTable(list, paginate = false) {
           </td>
           <td>${stBadge}</td>
           <td style="white-space:nowrap;">
-            <div style="display:flex;flex-direction:column;gap:5px;">
+            <div style="display:flex;flex-direction:column;gap:4px;">
               <button class="btn sm" data-act="edit-query" data-v="${esc(q.id)}">✎ Edit / Jawab</button>
-              ${q.status !== 'Answered' ? `<button class="btn sm navy" data-act="open-reminder" data-v="SINGLE:${esc(q.id)}">✉ Reminder</button>` : ''}
+              <button class="btn sm" style="background:#FFFBEB;border-color:#FDE68A;color:#92400E;" data-act="open-eng" data-v="${esc(q.id)}">📅 Engagement</button>
+              ${q.status !== 'Answered' ? `<button class="btn sm navy" data-act="open-reminder" data-v="SINGLE:${esc(q.id)}">✉ Reminder PIC</button>` : ''}
+              <button class="btn sm danger" data-act="delete-query" data-v="${esc(q.id)}">🗑 Hapus</button>
             </div>
           </td>
         </tr>`;
@@ -401,22 +538,25 @@ function renderQueryTable(list, paginate = false) {
   </table></div>${pager}`;
 }
 
-// ---------------- VIEW 3: INPUT & IMPORT DATA ----------------
+// ---------------- VIEW 3: INPUT, DATASET & HISTORY UPLOAD ----------------
 function viewInput() {
   const allThemes = [...new Set([...ENV_THEMES, ...SOC_THEMES, ...GOV_THEMES])];
+  const datasets = getAvailableSources();
+  const history = S.uploadHistory || [];
+
   return `
     <div class="grid-2">
       <section class="card">
         <div class="card-head">
           <div>
             <h2>1. Import / Tambah dari Excel (.xlsx)</h2>
-            <div class="muted small">Mendukung 100% struktur <i>Dashboard_Investor_Queries</i> &amp; <i>Investor &amp; CRA Main Contact Database</i></div>
+            <div class="muted small">Unggah file Excel baru — tercatat otomatis di Riwayat Upload &amp; bisa dihapus kapan saja</div>
           </div>
         </div>
         <label class="drop" id="drop-excel">
           <div style="font-size:24px;">📊</div>
           <b>Klik atau Seret File Excel (.xlsx / .xls / .csv)</b>
-          <span class="muted small">Otomatis memisahkan Environment, Social, Governance &amp; menghapus kode T0x</span>
+          <span class="muted small">Mendukung <i>Dashboard_Investor_Queries</i> &amp; <i>Investor &amp; CRA Main Contact Database</i></span>
           <input type="file" id="file-excel" accept=".xlsx,.xls,.csv" hidden>
         </label>
       </section>
@@ -442,7 +582,50 @@ function viewInput() {
     <section class="card">
       <div class="card-head">
         <div>
-          <h2>3. Input Manual / Quick Paste Pertanyaan</h2>
+          <h2>3. Riwayat Upload &amp; Manajemen Dataset (${datasets.length} Dataset Aktif)</h2>
+          <div class="muted small">Lacak seluruh riwayat unggahan file dan hapus dataset tertentu beserta seluruh pertanyaannya jika sudah tidak diperlukan</div>
+        </div>
+      </div>
+      ${datasets.length ? `
+        <div style="margin-bottom:16px;">
+          <div class="small b muted" style="margin-bottom:8px;">DATASET AKTIF SAAT INI (BERDASARKAN SUMBER):</div>
+          <div class="scroll"><table class="tbl">
+            <thead><tr><th>Nama Dataset</th><th>Jumlah Pertanyaan</th><th>Aksi</th></tr></thead>
+            <tbody>
+              ${datasets.map((d) => `<tr>
+                <td class="b">${esc(d.name)}</td>
+                <td><span class="pill info">${d.count} pertanyaan</span></td>
+                <td><button class="btn sm danger" data-act="delete-dataset" data-v="${esc(d.name)}">🗑 Hapus Seluruh Dataset Ini</button></td>
+              </tr>`).join('')}
+            </tbody>
+          </table></div>
+        </div>` : '<p class="muted small">Tidak ada dataset aktif.</p>'}
+
+      <div class="small b muted" style="margin-bottom:8px;">LOG HISTORY UPLOAD FILE:</div>
+      ${history.length ? `<div class="scroll"><table class="tbl">
+        <thead><tr><th>Waktu Upload</th><th>Nama File / Sumber</th><th>Tipe</th><th>Baris Masuk</th><th>Duplikat Dilewati</th><th>Aksi</th></tr></thead>
+        <tbody>
+          ${history.slice().reverse().map((h) => `<tr>
+            <td style="white-space:nowrap;">${esc(h.uploadedAt ? new Date(h.uploadedAt).toLocaleString('id-ID') : '–')}</td>
+            <td><div class="b">${esc(h.fileName || h.datasetName)}</div><div class="muted small">${esc(h.datasetName || '')}</div></td>
+            <td><span class="pill neutral">${esc(h.type || 'Excel')}</span></td>
+            <td class="b" style="color:var(--green);">+${h.addedCount ?? 0}</td>
+            <td class="muted">${h.duplicateSkipped ?? 0}</td>
+            <td>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${h.batchId ? `<button class="btn sm danger" data-act="delete-batch" data-v="${esc(h.batchId)}">🗑 Hapus Batch Data</button>` : ''}
+                <button class="btn sm ghost" data-act="del-hist-log" data-v="${esc(h.id)}">Hapus Log</button>
+              </div>
+            </td>
+          </tr>`).join('')}
+        </tbody>
+      </table></div>` : '<p class="muted small">Belum ada riwayat upload.</p>'}
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>4. Input Manual / Quick Paste Pertanyaan (+ Opsional Jadwal Engagement)</h2>
           <div class="muted small">Masukkan satu pertanyaan atau tempel beberapa baris sekaligus (1 baris = 1 pertanyaan)</div>
         </div>
       </div>
@@ -485,12 +668,22 @@ function viewInput() {
             </select>
           </div>
         </div>
-        <div class="fld" style="margin-bottom:12px;">
-          <label>Tema Spesifik (Opsional — kosongkan untuk Auto-Tagging)</label>
-          <select id="m-theme">
-            <option value="">-- Otomatis Deteksi Tema --</option>
-            ${allThemes.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}
-          </select>
+        <div class="form-grid" style="margin-bottom:12px;">
+          <div class="fld">
+            <label>Tema Spesifik (Opsional — kosongkan untuk Auto-Tagging)</label>
+            <select id="m-theme">
+              <option value="">-- Otomatis Deteksi Tema --</option>
+              ${allThemes.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="fld">
+            <label>Tanggal Reminder Engagement (Opsional — jika investor minta follow-up/call)</label>
+            <input type="date" id="m-eng-date">
+          </div>
+          <div class="fld">
+            <label>Agenda / Catatan Engagement (Opsional)</label>
+            <input type="text" id="m-eng-title" placeholder="Contoh: 1-on-1 Update Call Q3 / Follow-up NZE">
+          </div>
         </div>
         <div class="fld" style="margin-bottom:14px;">
           <label>Daftar Pertanyaan * (Pisahkan dengan Enter/baris baru jika lebih dari 1 pertanyaan)</label>
@@ -574,17 +767,17 @@ function viewSettings() {
     </section>
 
     <section class="card">
-      <div class="card-head"><h2>Cadangan &amp; Reset Database Lengkap (${S.queries.length} Baris)</h2></div>
+      <div class="card-head"><h2>Cadangan &amp; Reset Database (${S.queries.length} Baris Aktif)</h2></div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
         <button class="btn" data-act="backup-json">Unduh Backup (.json)</button>
         <label class="btn">Pulihkan Backup (.json)<input type="file" id="restore-json" accept=".json" hidden></label>
-        <button class="btn danger" data-act="reset-db">Reset ke Master Excel Awal (${S.queries.length} Baris)</button>
+        <button class="btn danger" data-act="reset-db">Reset ke Master Excel Awal (604 Baris)</button>
       </div>
     </section>
   `;
 }
 
-// ---------------- MODALS: EDIT QUERY & EMAIL REMINDER ----------------
+// ---------------- MODALS: EDIT QUERY, ENGAGEMENT REMINDER, & PIC EMAIL REMINDER ----------------
 function renderEditModal() {
   if (!ui.editId) return '';
   const q = S.queries.find((x) => x.id === ui.editId);
@@ -615,7 +808,7 @@ function renderEditModal() {
           <div class="fld"><label>PIC Penjawab</label>
             <input type="text" id="e-pic" value="${esc(q.pic)}">
           </div>
-          <div class="fld"><label>Deadline</label>
+          <div class="fld"><label>Deadline Jawaban</label>
             <input type="date" id="e-deadline" value="${esc(q.deadline)}">
           </div>
         </div>
@@ -633,13 +826,116 @@ function renderEditModal() {
           <textarea id="e-answer" rows="4" placeholder="Isi ringkasan jawaban atau posisi resmi Pertamina...">${esc(q.answer || '')}</textarea>
         </div>
         <div style="display:flex;justify-content:space-between;gap:10px;">
-          <button type="button" class="btn danger" data-act="delete-query" data-v="${esc(q.id)}">Hapus Pertanyaan</button>
+          <button type="button" class="btn danger" data-act="delete-query" data-v="${esc(q.id)}">🗑 Hapus Pertanyaan</button>
           <div style="display:flex;gap:8px;">
             <button type="button" class="btn" data-act="close-modal">Batal</button>
             <button type="submit" class="btn primary">Simpan Perubahan</button>
           </div>
         </div>
       </form>
+    </div>
+  </div>`;
+}
+
+function renderEngagementModal() {
+  if (!ui.engModalId) return '';
+  const q = S.queries.find((x) => x.id === ui.engModalId);
+  if (!q) return '';
+
+  const isEN = ui.engLang === 'EN';
+  const engDate = q.engagementDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+  const engTitle = q.engagementTitle || `Follow-Up Engagement & Update (${q.investor})`;
+  const engContact = q.engagementContact || '';
+
+  const subject = isEN
+    ? `[ENGAGEMENT FOLLOW-UP] ${engTitle} – PT Pertamina (Persero)`
+    : `[FOLLOW-UP ENGAGEMENT] ${engTitle} – PT Pertamina (Persero)`;
+
+  const body = isEN
+    ? `Dear ${q.investor} Team,
+
+Following up on our recent discussion regarding "${stripTaxonomyCode(q.theme)}" (${q.id}), we would like to coordinate our upcoming engagement scheduled around ${engDate}.
+
+Agenda / Reference:
+- Topic: ${engTitle}
+- Key Query: ${q.question}
+${q.engagementNote ? `- Notes: ${q.engagementNote}
+` : ''}
+Please let us know your preferred time slot or any specific materials you would like us to prepare ahead of the session.
+
+Best regards,
+${S.settings.unit}
+${S.settings.company}`
+    : `Yth. Tim ${q.investor},
+
+Menindaklanjuti diskusi kita sebelumnya terkait "${stripTaxonomyCode(q.theme)}" (${q.id}), bersama ini kami sampaikan pengingat dan koordinasi jadwal engagement/follow-up yang direncanakan pada ${engDate}.
+
+Agenda / Referensi:
+- Topik: ${engTitle}
+- Pertanyaan Terkait: ${q.question}
+${q.engagementNote ? `- Catatan: ${q.engagementNote}
+` : ''}
+Mohon konfirmasi ketersediaan waktu Bapak/Ibu atau materi tambahan yang diharapkan untuk dapat kami siapkan.
+
+Terima kasih,
+${S.settings.unit}
+${S.settings.company}`;
+
+  const mailtoHref = `mailto:${encodeURIComponent(engContact)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+
+  return `<div class="modal-backdrop" id="modal-bg">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>📅 Reminder Engagement Investor (${esc(q.investor)} · ${esc(q.id)})</h3>
+        <button class="close-x" data-act="close-modal">&times;</button>
+      </div>
+      <form id="eng-form">
+        <div class="form-grid" style="margin-bottom:12px;">
+          <div class="fld">
+            <label>Tanggal Target Engagement *</label>
+            <input type="date" id="eng-date" value="${esc(engDate)}" required>
+          </div>
+          <div class="fld">
+            <label>Status Engagement</label>
+            <select id="eng-status">
+              <option value="Scheduled" ${(q.engagementStatus || 'Scheduled') === 'Scheduled' ? 'selected' : ''}>Scheduled (Terjadwal)</option>
+              <option value="Need Follow-Up" ${q.engagementStatus === 'Need Follow-Up' ? 'selected' : ''}>Need Follow-Up (Perlu Reminder)</option>
+              <option value="Done" ${q.engagementStatus === 'Done' ? 'selected' : ''}>Done (Sudah Terlaksana)</option>
+            </select>
+          </div>
+          <div class="fld">
+            <label>Email Kontak Investor / PIC</label>
+            <input type="email" id="eng-contact" value="${esc(engContact)}" placeholder="analyst@investor.com">
+          </div>
+          <div class="fld">
+            <label>Judul / Jenis Engagement</label>
+            <input type="text" id="eng-title" value="${esc(engTitle)}" placeholder="1-on-1 Call / Follow-up Update">
+          </div>
+        </div>
+        <div class="fld" style="margin-bottom:12px;">
+          <label>Catatan Permintaan Investor</label>
+          <input type="text" id="eng-note" value="${esc(q.engagementNote || '')}" placeholder="Contoh: Investor meminta update setelah rilis SR atau putusan final">
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+          ${q.engagementDate ? `<button type="button" class="btn sm danger" data-act="clear-eng" data-v="${esc(q.id)}">Hapus Jadwal Engagement</button>` : '<span></span>'}
+          <button type="submit" class="btn primary">💾 Simpan Jadwal Reminder</button>
+        </div>
+      </form>
+
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <span class="small b" style="color:var(--navy);">DRAF EMAIL FOLLOW-UP ENGAGEMENT:</span>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn sm ${!isEN ? 'navy' : ''}" data-act="eng-lang" data-v="ID">ID</button>
+            <button type="button" class="btn sm ${isEN ? 'navy' : ''}" data-act="eng-lang" data-v="EN">EN</button>
+          </div>
+        </div>
+        <textarea id="eng-body" rows="7" style="width:100%;margin-bottom:10px;">${esc(body)}</textarea>
+        <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn" data-act="copy-eng-email" data-subj="${esc(subject)}">📋 Salin Draf Email</button>
+          <a class="btn navy" href="${mailtoHref}">✉ Buka di Outlook / Mail</a>
+        </div>
+      </div>
     </div>
   </div>`;
 }
@@ -681,7 +977,7 @@ function renderReminderModal() {
   return `<div class="modal-backdrop" id="modal-bg">
     <div class="modal">
       <div class="modal-head">
-        <h3>✉ Generator Email Reminder (${esc(picName)})</h3>
+        <h3>✉ Generator Email Reminder PIC (${esc(picName)})</h3>
         <button class="close-x" data-act="close-modal">&times;</button>
       </div>
       <div style="display:flex;gap:8px;margin-bottom:12px;">
@@ -720,12 +1016,13 @@ function render() {
   app.innerHTML = renderHeader()
     + `<main class="wrap main">${view()}</main>`
     + renderEditModal()
+    + renderEngagementModal()
     + renderReminderModal()
     + (ui.toast ? `<div class="toast">${esc(ui.toast)}</div>` : '');
 }
 
 document.addEventListener('click', async (e) => {
-  if (e.target.id === 'modal-bg') { ui.editId = null; ui.reminderPic = null; render(); return; }
+  if (e.target.id === 'modal-bg') { ui.editId = null; ui.reminderPic = null; ui.engModalId = null; render(); return; }
   const btn = e.target.closest('[data-act]');
   if (!btn) return;
   const act = btn.dataset.act, v = btn.dataset.v;
@@ -735,9 +1032,25 @@ document.addEventListener('click', async (e) => {
   else if (act === 'page-next') { ui.page++; render(); }
   else if (act === 'clear-filters') { ui.source = 'ALL'; ui.year = 'ALL'; ui.quarter = 'ALL'; ui.status = 'ALL'; ui.search = ''; ui.page = 1; render(); }
   else if (act === 'edit-query') { ui.editId = v; render(); }
-  else if (act === 'close-modal') { ui.editId = null; ui.reminderPic = null; render(); }
+  else if (act === 'close-modal') { ui.editId = null; ui.reminderPic = null; ui.engModalId = null; render(); }
   else if (act === 'open-reminder') { ui.reminderPic = v; render(); }
   else if (act === 'rem-lang') { ui.reminderLang = v; render(); }
+  else if (act === 'open-eng') { ui.engModalId = v; render(); }
+  else if (act === 'eng-lang') { ui.engLang = v; render(); }
+  else if (act === 'done-eng') {
+    const q = S.queries.find((x) => x.id === v);
+    if (q) { q.engagementStatus = 'Done'; saveState(S); toast(`Jadwal engagement ${q.investor} ditandai selesai.`); }
+  }
+  else if (act === 'clear-eng') {
+    const q = S.queries.find((x) => x.id === v);
+    if (q) { delete q.engagementDate; delete q.engagementTitle; delete q.engagementNote; delete q.engagementStatus; saveState(S); ui.engModalId = null; toast('Jadwal engagement dihapus.'); }
+  }
+  else if (act === 'copy-eng-email') {
+    const subj = btn.dataset.subj;
+    const body = document.getElementById('eng-body').value;
+    await navigator.clipboard.writeText(`Subject: ${subj}\n\n${body}`);
+    toast('Draf email engagement disalin ke clipboard!');
+  }
   else if (act === 'copy-email') {
     const subj = document.getElementById('rem-subj').value;
     const body = document.getElementById('rem-body').value;
@@ -747,8 +1060,55 @@ document.addEventListener('click', async (e) => {
   else if (act === 'delete-query') {
     if (confirm(`Hapus pertanyaan ${v}?`)) {
       S.queries = S.queries.filter((x) => x.id !== v);
+      ui.selectedIds.delete(v);
       saveState(S); ui.editId = null; toast('Pertanyaan dihapus.');
     }
+  }
+  else if (act === 'toggle-page-select') {
+    const list = getFilteredQueries();
+    const slice = list.slice((ui.page - 1) * ui.pageSize, ui.page * ui.pageSize);
+    const allSel = slice.every((q) => ui.selectedIds.has(q.id));
+    slice.forEach((q) => { if (allSel) ui.selectedIds.delete(q.id); else ui.selectedIds.add(q.id); });
+    render();
+  }
+  else if (act === 'clear-select') { ui.selectedIds.clear(); render(); }
+  else if (act === 'delete-selected') {
+    const cnt = ui.selectedIds.size;
+    if (cnt && confirm(`Yakin hapus ${cnt} pertanyaan yang dipilih?`)) {
+      S.queries = S.queries.filter((x) => !ui.selectedIds.has(x.id));
+      ui.selectedIds.clear();
+      saveState(S); toast(`${cnt} pertanyaan berhasil dihapus.`);
+    }
+  }
+  else if (act === 'delete-filtered') {
+    const list = getFilteredQueries();
+    if (list.length && confirm(`Yakin hapus SELURUH ${list.length} pertanyaan yang tampil di filter saat ini?`)) {
+      const delSet = new Set(list.map((x) => x.id));
+      S.queries = S.queries.filter((x) => !delSet.has(x.id));
+      ui.selectedIds.clear();
+      saveState(S); toast(`${delSet.size} pertanyaan berhasil dihapus.`);
+    }
+  }
+  else if (act === 'delete-dataset') {
+    const count = S.queries.filter((q) => (q.sourceSheet || 'Lainnya') === v).length;
+    if (confirm(`Hapus seluruh dataset "${v}" (${count} pertanyaan)?`)) {
+      S.queries = S.queries.filter((q) => (q.sourceSheet || 'Lainnya') !== v);
+      if (ui.source === v) ui.source = 'ALL';
+      ui.selectedIds.clear();
+      saveState(S); toast(`Dataset "${v}" (${count} pertanyaan) dihapus.`);
+    }
+  }
+  else if (act === 'delete-batch') {
+    const count = S.queries.filter((q) => q.uploadBatchId === v).length;
+    if (confirm(`Hapus semua data dari batch upload ini (${count} pertanyaan)?`)) {
+      S.queries = S.queries.filter((q) => q.uploadBatchId !== v);
+      S.uploadHistory = (S.uploadHistory || []).filter((h) => h.batchId !== v);
+      saveState(S); toast(`Batch upload (${count} pertanyaan) berhasil dihapus.`);
+    }
+  }
+  else if (act === 'del-hist-log') {
+    S.uploadHistory = (S.uploadHistory || []).filter((h) => h.id !== v);
+    saveState(S); toast('Catatan riwayat upload dihapus.');
   }
   else if (act === 'export-excel') {
     const list = getFilteredQueries();
@@ -767,6 +1127,8 @@ document.addEventListener('click', async (e) => {
     const inv = document.getElementById('wp-investor').value.trim() || 'Investor (Word Import)';
     const date = document.getElementById('wp-date').value || todayStr();
     const deadline = document.getElementById('wp-deadline').value || todayStr();
+    const batchId = `BATCH-${Date.now()}`;
+    const srcLabel = `Word: ${wp.fileName}`;
     let added = 0;
     wp.items.forEach((it, idx) => {
       if (!it.selected) return;
@@ -789,10 +1151,22 @@ document.addEventListener('click', async (e) => {
         status: 'Pending',
         answer: '',
         answeredDate: '',
-        sourceSheet: 'Word Import',
+        sourceSheet: srcLabel,
+        uploadBatchId: batchId,
         includeFlag: 'Include'
       });
       added++;
+    });
+    if (!Array.isArray(S.uploadHistory)) S.uploadHistory = [];
+    S.uploadHistory.push({
+      id: `HIST-${Date.now()}`,
+      batchId,
+      datasetName: srcLabel,
+      fileName: wp.fileName,
+      type: 'Word (.docx)',
+      uploadedAt: new Date().toISOString(),
+      addedCount: added,
+      duplicateSkipped: 0
     });
     saveState(S);
     ui.wordPreview = null;
@@ -816,9 +1190,45 @@ document.addEventListener('click', async (e) => {
     S.settings.pics.splice(+v, 1);
     saveState(S); toast('PIC dihapus.');
   }
+  else if (act === 'od-create') {
+    try {
+      await linkNewOneDriveFile(S);
+      toast('Terhubung! File master OneDrive dibuat & auto-save aktif.');
+    } catch (err) {
+      if (err.name !== 'AbortError') toast('Gagal menghubungkan OneDrive: ' + err.message);
+    }
+  }
+  else if (act === 'od-open') {
+    try {
+      const loaded = await openExistingOneDriveFile();
+      S = loaded;
+      saveState(S);
+      toast(`Berhasil memuat ${S.queries.length} pertanyaan terbaru dari OneDrive!`);
+    } catch (err) {
+      if (err.name !== 'AbortError') toast('Gagal membuka file OneDrive: ' + err.message);
+    }
+  }
+  else if (act === 'od-pull') {
+    try {
+      const loaded = await readStateFromOneDrive();
+      S = loaded;
+      saveState(S);
+      toast(`Data diperbarui dari OneDrive (${S.queries.length} pertanyaan).`);
+    } catch (err) {
+      toast('Gagal memuat dari OneDrive: ' + err.message);
+    }
+  }
+  else if (act === 'od-push') {
+    const ok = await writeStateToOneDrive(S);
+    toast(ok ? 'Seluruh data berhasil disimpan ke file OneDrive!' : 'Gagal menyimpan. Klik "Buka File Master di OneDrive" untuk memberi izin akses.');
+  }
+  else if (act === 'od-unlink') {
+    await clearSavedOneDriveHandle();
+    toast('Koneksi file OneDrive diputus.');
+  }
   else if (act === 'backup-json') { exportJsonBackup(S); }
   else if (act === 'reset-db') {
-    if (confirm('Kembalikan database ke master lengkap dari kedua file Excel?')) { S = resetToSeed(); toast('Database dipulihkan ke master lengkap.'); }
+    if (confirm('Kembalikan database ke master lengkap dari kedua file Excel (604 baris)?')) { S = resetToSeed(); toast('Database dipulihkan ke master lengkap.'); }
   }
 });
 
@@ -827,6 +1237,12 @@ document.addEventListener('change', async (e) => {
   if (t.dataset.filter) {
     ui[t.dataset.filter] = t.value;
     ui.page = 1;
+    render();
+    return;
+  }
+  if (t.dataset.selId) {
+    if (t.checked) ui.selectedIds.add(t.dataset.selId);
+    else ui.selectedIds.delete(t.dataset.selId);
     render();
     return;
   }
@@ -841,17 +1257,30 @@ document.addEventListener('change', async (e) => {
     return;
   }
   if (t.id === 'file-excel' && t.files[0]) {
+    const file = t.files[0];
     try {
-      const rows = await parseExcelFile(t.files[0]);
+      const batchId = `BATCH-${Date.now()}`;
+      const rows = await parseExcelFile(file, batchId);
       if (!rows.length) { toast('Tidak ditemukan baris pertanyaan valid di file Excel.'); return; }
-      // Deduplikasi berdasarkan id + question
       const existingKeys = new Set(S.queries.map((x) => `${x.investor}||${x.question.slice(0, 60)}`));
       const fresh = rows.filter((x) => !existingKeys.has(`${x.investor}||${x.question.slice(0, 60)}`));
+      const dupCount = rows.length - fresh.length;
       S.queries = [...fresh, ...S.queries];
+      if (!Array.isArray(S.uploadHistory)) S.uploadHistory = [];
+      S.uploadHistory.push({
+        id: `HIST-${Date.now()}`,
+        batchId,
+        datasetName: fresh[0] ? fresh[0].sourceSheet : file.name,
+        fileName: file.name,
+        type: 'Excel (.xlsx)',
+        uploadedAt: new Date().toISOString(),
+        addedCount: fresh.length,
+        duplicateSkipped: dupCount
+      });
       saveState(S);
       ui.route = 'dashboard';
       location.hash = '#/dashboard';
-      toast(`Selesai! ${fresh.length} baris baru ditambahkan (${rows.length - fresh.length} duplikat dilewati).`);
+      toast(`Upload selesai! ${fresh.length} baris baru masuk (${dupCount} duplikat dilewati).`);
     } catch (err) {
       toast('Gagal membaca Excel: ' + err.message);
     }
@@ -905,6 +1334,8 @@ document.addEventListener('submit', (e) => {
     const prefPillar = document.getElementById('m-pillar').value;
     const prefPic = document.getElementById('m-pic').value;
     const prefTheme = stripTaxonomyCode(document.getElementById('m-theme').value);
+    const engDate = document.getElementById('m-eng-date').value;
+    const engTitle = document.getElementById('m-eng-title').value.trim();
     const rawLines = document.getElementById('m-questions').value
       .split(/\r?\n+/)
       .map((l) => l.replace(/^[\s\d\.\-\*\)]+/, '').trim())
@@ -930,6 +1361,9 @@ document.addEventListener('submit', (e) => {
         status: 'Pending',
         answer: '',
         answeredDate: '',
+        engagementDate: engDate || '',
+        engagementTitle: engTitle || (engDate ? `Follow-up Engagement (${investor})` : ''),
+        engagementStatus: engDate ? 'Scheduled' : '',
         sourceSheet: 'Manual Input',
         includeFlag: 'Include'
       });
@@ -955,6 +1389,19 @@ document.addEventListener('submit', (e) => {
     ui.editId = null;
     toast(`Pertanyaan ${q.id} diperbarui.`);
   }
+  else if (e.target.id === 'eng-form') {
+    e.preventDefault();
+    const q = S.queries.find((x) => x.id === ui.engModalId);
+    if (!q) return;
+    q.engagementDate = document.getElementById('eng-date').value;
+    q.engagementStatus = document.getElementById('eng-status').value;
+    q.engagementContact = document.getElementById('eng-contact').value.trim();
+    q.engagementTitle = document.getElementById('eng-title').value.trim();
+    q.engagementNote = document.getElementById('eng-note').value.trim();
+    saveState(S);
+    ui.engModalId = null;
+    toast(`Reminder engagement untuk ${q.investor} (${q.engagementDate}) disimpan!`);
+  }
 });
 
 function syncRoute() {
@@ -963,4 +1410,5 @@ function syncRoute() {
   render();
 }
 window.addEventListener('hashchange', syncRoute);
+initOneDriveHandle().then(() => render());
 syncRoute();
